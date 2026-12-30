@@ -219,10 +219,6 @@ export function RemindersPage() {
           </div>
         </div>
 
-        <p className="text-xs text-stone-500 dark:text-stone-400 bg-[#FFF9F0] dark:bg-[#1C1917] border border-stone-200 dark:border-stone-800 rounded-lg px-4 py-3">
-          {t('rem.emailNotice')}
-        </p>
-
         {loading ? (
           <div className="h-40 rounded-xl bg-stone-200/60 dark:bg-stone-800/60 animate-pulse" />
         ) : tab === 'reminders' ? (
@@ -412,7 +408,6 @@ export function RemindersPage() {
                 >
                   <option value="in_app">{t('rem.ch.in_app')}</option>
                   <option value="push">{t('rem.ch.push')}</option>
-                  <option value="email">{t('rem.ch.email')}</option>
                 </select>
               </div>
             </div>

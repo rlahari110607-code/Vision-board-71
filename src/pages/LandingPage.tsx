@@ -14,13 +14,13 @@ import { useApp } from '../contexts/AppContext.tsx';
 import { STUDIO_IMAGES, VISION_TEMPLATES } from '../data/templates.ts';
 import { LANGUAGE_OPTIONS } from '../lib/i18n.ts';
 import { TemplateCover } from '../components/Stickers.tsx';
-import { GoogleMark, ThemeToggle } from '../components/ui/Controls.tsx';
+import { ThemeToggle } from '../components/ui/Controls.tsx';
 import type { LanguageCode } from '../types/models.ts';
 
 const FAQ_ITEMS = [
   {
-    q: 'How do I sign in to DREAVIQUE?',
-    a: 'DREAVIQUE uses secure Google Sign-In only. There are no passwords to create or remember, and your boards, goals, and reminders stay private to your Google account.',
+    q: 'Do I need to create an account or sign in?',
+    a: 'No. DREAVIQUE opens directly with zero login, passwords, or popups. All your vision boards, images, goals, reminders, and settings save automatically in your browser, and you can export or restore a full JSON backup anytime in Settings.',
   },
   {
     q: 'Will changing the language translate my personal goals?',
@@ -31,8 +31,8 @@ const FAQ_ITEMS = [
     a: 'Yes. Upload photos directly from your device, paste HTTPS image links, or choose from the built-in studio gallery. Every board exports cleanly to PNG, PDF, or print layout.',
   },
   {
-    q: 'Can I share a vision board without exposing my account?',
-    a: 'Yes. Sharing creates a separate read-only snapshot link that contains zero email or private profile information. You can switch a board back to private at any time.',
+    q: 'Is my data private and kept separate from other users?',
+    a: 'Yes. Each browser receives its own unique anonymous workspace identifier, and your vision boards, images, goals, and reminders stay privately inside your browser storage with zero account exposure.',
   },
 ];
 
@@ -55,19 +55,10 @@ const TESTIMONIALS = [
 ];
 
 export function LandingPage() {
-  const { user, signingIn, loginWithGoogle, language, setLanguage, t } = useApp();
+  const { language, setLanguage, t } = useApp();
   const navigate = useNavigate();
   const [openFaq, setOpenFaq] = useState<number | null>(0);
   const [previewLang, setPreviewLang] = useState<LanguageCode>(language);
-
-  const handleStart = async () => {
-    if (user) {
-      navigate('/dashboard');
-      return;
-    }
-    const logged = await loginWithGoogle();
-    if (logged) navigate('/dashboard');
-  };
 
   const langSamples: Record<LanguageCode, { title: string; line: string; chip: string }> = {
     en: {
@@ -119,15 +110,12 @@ export function LandingPage() {
             </a>
           </nav>
 
-          <button
-            type="button"
-            onClick={() => void handleStart()}
-            disabled={signingIn}
-            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-[#292524] dark:bg-[#A78BFA] text-white dark:text-[#141210] hover:opacity-90 transition-opacity whitespace-nowrap shrink-0 disabled:opacity-60"
+          <Link
+            to="/dashboard"
+            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-[#292524] dark:bg-[#A78BFA] text-white dark:text-[#141210] hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
           >
-            {!user && <GoogleMark className="w-4 h-4 bg-white rounded-full p-0.5" />}
-            <span>{user ? t('nav.openApp') : signingIn ? t('auth.signingIn') : t('nav.signIn')}</span>
-          </button>
+            <span>{t('nav.openDashboard')}</span>
+          </Link>
         </div>
       </header>
 
@@ -154,25 +142,29 @@ export function LandingPage() {
               </p>
 
               <div className="flex flex-wrap items-center gap-3 pt-2">
-                <button
-                  type="button"
-                  onClick={() => void handleStart()}
-                  disabled={signingIn}
+                <Link
+                  to="/boards"
                   className="inline-flex items-center gap-2 px-6 py-3 text-sm font-medium rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white transition-colors whitespace-nowrap"
                 >
                   <span>{t('hero.ctaPrimary')}</span>
                   <ArrowRight className="w-4 h-4" />
-                </button>
-                <a
-                  href="#templates"
-                  className="inline-flex items-center gap-2 px-6 py-3 text-sm font-medium rounded-lg border border-stone-300 dark:border-stone-700 text-stone-800 dark:text-stone-100 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors whitespace-nowrap"
+                </Link>
+                <Link
+                  to="/templates"
+                  className="inline-flex items-center gap-2 px-5 py-3 text-sm font-medium rounded-lg border border-stone-300 dark:border-stone-700 text-stone-800 dark:text-stone-100 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors whitespace-nowrap"
                 >
                   {t('hero.ctaSecondary')}
-                </a>
+                </Link>
+                <Link
+                  to="/dashboard"
+                  className="inline-flex items-center gap-2 px-5 py-3 text-sm font-medium rounded-lg border border-stone-200 dark:border-stone-800 text-stone-700 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors whitespace-nowrap"
+                >
+                  {t('nav.openDashboard')}
+                </Link>
               </div>
 
               <div className="flex flex-wrap items-center gap-x-4 gap-y-2 pt-3 text-xs text-stone-500 dark:text-stone-400">
-                <span>{t('hero.authNote')}</span>
+                <span>{t('hero.directNote')}</span>
                 <span aria-hidden="true">·</span>
                 <ThemeToggle />
               </div>
@@ -332,7 +324,7 @@ export function LandingPage() {
               </div>
               <button
                 type="button"
-                onClick={() => void handleStart()}
+                onClick={() => navigate('/templates')}
                 className="text-sm font-medium text-[#6D28D9] dark:text-[#C4B5FD] hover:underline whitespace-nowrap"
               >
                 {t('templates.title')} →
@@ -344,13 +336,7 @@ export function LandingPage() {
                 <button
                   key={tpl.id}
                   type="button"
-                  onClick={() => {
-                    if (user) {
-                      navigate('/templates');
-                    } else {
-                      void handleStart();
-                    }
-                  }}
+                  onClick={() => navigate('/templates')}
                   className="group text-left rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#1C1917] overflow-hidden hover:border-[#A78BFA] transition-colors flex flex-col"
                 >
                   <TemplateCover template={tpl} title={t(tpl.titleKey)} />
@@ -477,15 +463,13 @@ export function LandingPage() {
           </div>
 
           <div className="mt-14 text-center">
-            <button
-              type="button"
-              onClick={() => void handleStart()}
-              disabled={signingIn}
+            <Link
+              to="/boards"
               className="inline-flex items-center gap-2 px-7 py-3 text-sm font-medium rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white transition-colors"
             >
               <span>{t('hero.ctaPrimary')}</span>
               <ArrowRight className="w-4 h-4" />
-            </button>
+            </Link>
           </div>
         </section>
       </main>
@@ -497,11 +481,11 @@ export function LandingPage() {
             <a href="#features" className="hover:text-stone-900 dark:hover:text-stone-200">
               {t('nav.features')}
             </a>
-            <a href="#templates" className="hover:text-stone-900 dark:hover:text-stone-200">
+            <Link to="/templates" className="hover:text-stone-900 dark:hover:text-stone-200">
               {t('nav.templates')}
-            </a>
-            <Link to="/auth" className="hover:text-stone-900 dark:hover:text-stone-200">
-              {t('nav.signIn')}
+            </Link>
+            <Link to="/dashboard" className="hover:text-stone-900 dark:hover:text-stone-200">
+              {t('nav.openDashboard')}
             </Link>
           </div>
         </div>

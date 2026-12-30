@@ -1,9 +1,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
-import { auth, getFriendlyErrorMessage, signInWithGoogle, signOutUser } from '../lib/firebase.ts';
 import {
   createNotification,
   fetchOrCreateProfile,
+  getOrCreateWorkspaceId,
   listNotifications,
   listReminders,
   updateProfileDoc,
@@ -12,6 +11,13 @@ import {
 import { translate } from '../lib/i18n.ts';
 import type { LanguageCode, ThemeMode, UserProfile } from '../types/models.ts';
 
+export interface WorkspaceUser {
+  uid: string;
+  displayName: string;
+  email: string;
+  photoURL: string;
+}
+
 interface ToastMessage {
   id: string;
   message: string;
@@ -19,10 +25,9 @@ interface ToastMessage {
 }
 
 interface AppContextValue {
-  user: User | null;
+  user: WorkspaceUser;
   profile: UserProfile | null;
   authReady: boolean;
-  signingIn: boolean;
   language: LanguageCode;
   theme: ThemeMode;
   unreadCount: number;
@@ -30,9 +35,8 @@ interface AppContextValue {
   setTheme: (mode: ThemeMode) => Promise<void>;
   toggleTheme: () => Promise<void>;
   refreshProfile: (patch?: Partial<UserProfile>) => Promise<void>;
+  reloadWorkspaceProfile: () => Promise<void>;
   refreshUnreadCount: () => Promise<void>;
-  loginWithGoogle: () => Promise<User | null>;
-  logout: () => Promise<void>;
   notify: (message: string, tone?: 'success' | 'error' | 'info') => void;
   t: (key: string) => string;
 }
@@ -43,35 +47,59 @@ const LANG_KEY = 'dreavique_lang';
 const THEME_KEY = 'dreavique_theme';
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<User | null>(null);
+  const [workspaceId] = useState<string>(() => getOrCreateWorkspaceId());
   const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [authReady, setAuthReady] = useState(false);
-  const [signingIn, setSigningIn] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const [language, setLanguageState] = useState<LanguageCode>(() => {
-    const saved = localStorage.getItem(LANG_KEY);
-    if (saved === 'en' || saved === 'te' || saved === 'hi' || saved === 'ta') return saved;
+    try {
+      const saved = localStorage.getItem(LANG_KEY);
+      if (saved === 'en' || saved === 'te' || saved === 'hi' || saved === 'ta') return saved;
+    } catch {
+      // ignore storage errors
+    }
     return 'en';
   });
 
   const [theme, setThemeState] = useState<ThemeMode>(() => {
-    const saved = localStorage.getItem(THEME_KEY);
-    if (saved === 'dark' || saved === 'light') return saved;
+    try {
+      const saved = localStorage.getItem(THEME_KEY);
+      if (saved === 'dark' || saved === 'light') return saved;
+    } catch {
+      // ignore storage errors
+    }
     return 'light';
   });
 
-  const reminderCheckedFor = useRef<string | null>(null);
+  const reminderChecked = useRef(false);
+
+  const user = useMemo<WorkspaceUser>(
+    () => ({
+      uid: workspaceId,
+      displayName: profile?.fullName || 'Dreamer',
+      email: '',
+      photoURL: '',
+    }),
+    [workspaceId, profile?.fullName],
+  );
 
   useEffect(() => {
     document.documentElement.lang = language;
-    localStorage.setItem(LANG_KEY, language);
+    try {
+      localStorage.setItem(LANG_KEY, language);
+    } catch {
+      // ignore storage errors
+    }
   }, [language]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
-    localStorage.setItem(THEME_KEY, theme);
+    try {
+      localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      // ignore storage errors
+    }
   }, [theme]);
 
   const notify = useCallback((message: string, tone: 'success' | 'error' | 'info' = 'info') => {
@@ -83,21 +111,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refreshUnreadCount = useCallback(async () => {
-    if (!auth.currentUser) {
-      setUnreadCount(0);
-      return;
-    }
     try {
-      const items = await listNotifications(auth.currentUser.uid);
+      const items = await listNotifications(workspaceId);
       setUnreadCount(items.filter((n) => !n.isRead).length);
     } catch {
-      // ignore badge fetch errors
+      // ignore badge errors
     }
-  }, []);
+  }, [workspaceId]);
 
-  const processDueReminders = useCallback(async (uid: string) => {
+  const processDueReminders = useCallback(async () => {
     try {
-      const reminders = await listReminders(uid);
+      const reminders = await listReminders(workspaceId);
       const now = new Date();
       const todayStr = now.toISOString().slice(0, 10);
       const currentHM = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
@@ -128,14 +152,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (isDue && rem.lastTriggeredKey !== triggerKey) {
-          await createNotification(uid, {
+          await createNotification(workspaceId, {
             title: rem.title,
             message: rem.message || 'Time for your scheduled goal check-in.',
             type: 'reminder',
             isRead: false,
             relatedId: rem.goalId || rem.id,
           });
-          await updateReminderDoc(uid, rem.id, {
+          await updateReminderDoc(workspaceId, rem.id, {
             lastTriggeredKey: triggerKey,
             ...(rem.frequency === 'once' ? { isActive: false } : {}),
           });
@@ -152,7 +176,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
                 body: rem.message || 'Scheduled reminder check-in',
               });
             } catch {
-              // ignore browser push errors in restricted iframes
+              // ignore browser push errors in restricted contexts
             }
           }
         }
@@ -163,71 +187,58 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // silent background check
     }
-  }, [refreshUnreadCount]);
+  }, [workspaceId, refreshUnreadCount]);
+
+  const reloadWorkspaceProfile = useCallback(async () => {
+    const prof = await fetchOrCreateProfile({
+      uid: workspaceId,
+      email: '',
+      fullName: 'Dreamer',
+      avatarUrl: '',
+      defaultLang: language,
+      defaultTheme: theme,
+    });
+    setProfile(prof);
+    setLanguageState(prof.preferredLanguage);
+    setThemeState(prof.theme);
+    await refreshUnreadCount();
+  }, [workspaceId, language, theme, refreshUnreadCount]);
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
-      setUser(firebaseUser);
-      if (firebaseUser) {
-        try {
-          const prof = await fetchOrCreateProfile({
-            uid: firebaseUser.uid,
-            email: firebaseUser.email ?? '',
-            fullName: firebaseUser.displayName ?? 'Dreamer',
-            avatarUrl: firebaseUser.photoURL ?? '',
-            defaultLang: language,
-            defaultTheme: theme,
-          });
-          setProfile(prof);
-          setLanguageState(prof.preferredLanguage);
-          setThemeState(prof.theme);
-          await refreshUnreadCount();
-          if (reminderCheckedFor.current !== firebaseUser.uid) {
-            reminderCheckedFor.current = firebaseUser.uid;
-            void processDueReminders(firebaseUser.uid);
-          }
-        } catch (err) {
-          notify(getFriendlyErrorMessage(err, 'Could not load your profile.'), 'error');
-        }
-      } else {
-        setProfile(null);
-        setUnreadCount(0);
-        reminderCheckedFor.current = null;
+    void (async () => {
+      await reloadWorkspaceProfile();
+      if (!reminderChecked.current) {
+        reminderChecked.current = true;
+        void processDueReminders();
       }
-      setAuthReady(true);
-    });
-    return unsub;
+    })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const setLanguage = useCallback(
     async (lang: LanguageCode) => {
       setLanguageState(lang);
-      if (user) {
-        setProfile((prev) => (prev ? { ...prev, preferredLanguage: lang } : prev));
-        try {
-          await updateProfileDoc(user.uid, { preferredLanguage: lang });
-        } catch (err) {
-          notify(getFriendlyErrorMessage(err), 'error');
-        }
+      setProfile((prev) => (prev ? { ...prev, preferredLanguage: lang } : prev));
+      try {
+        await updateProfileDoc(workspaceId, { preferredLanguage: lang });
+      } catch {
+        // keep local preference responsive
       }
     },
-    [user, notify],
+    [workspaceId],
   );
 
   const setTheme = useCallback(
     async (mode: ThemeMode) => {
       setThemeState(mode);
-      if (user) {
-        setProfile((prev) => (prev ? { ...prev, theme: mode } : prev));
-        try {
-          await updateProfileDoc(user.uid, { theme: mode });
-        } catch {
-          // keep local toggle responsive
-        }
+      setProfile((prev) => (prev ? { ...prev, theme: mode } : prev));
+      try {
+        await updateProfileDoc(workspaceId, { theme: mode });
+      } catch {
+        // keep local toggle responsive
       }
     },
-    [user],
+    [workspaceId],
   );
 
   const toggleTheme = useCallback(async () => {
@@ -236,36 +247,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const refreshProfile = useCallback(
     async (patch?: Partial<UserProfile>) => {
-      if (!user) return;
-      if (patch) {
-        await updateProfileDoc(user.uid, patch);
-        setProfile((prev) => (prev ? { ...prev, ...patch, updatedAt: new Date().toISOString() } : prev));
-        if (patch.preferredLanguage) setLanguageState(patch.preferredLanguage);
-        if (patch.theme) setThemeState(patch.theme);
-      }
+      if (!patch) return;
+      await updateProfileDoc(workspaceId, patch);
+      setProfile((prev) => (prev ? { ...prev, ...patch, updatedAt: new Date().toISOString() } : prev));
+      if (patch.preferredLanguage) setLanguageState(patch.preferredLanguage);
+      if (patch.theme) setThemeState(patch.theme);
     },
-    [user],
+    [workspaceId],
   );
-
-  const loginWithGoogle = useCallback(async () => {
-    setSigningIn(true);
-    try {
-      const cred = await signInWithGoogle();
-      notify('Welcome to DREAVIQUE.', 'success');
-      return cred.user;
-    } catch (err) {
-      notify(getFriendlyErrorMessage(err, 'Google sign-in failed.'), 'error');
-      return null;
-    } finally {
-      setSigningIn(false);
-    }
-  }, [notify]);
-
-  const logout = useCallback(async () => {
-    await signOutUser();
-    setProfile(null);
-    notify('Signed out.', 'info');
-  }, [notify]);
 
   const t = useCallback((key: string) => translate(language, key), [language]);
 
@@ -273,8 +262,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     () => ({
       user,
       profile,
-      authReady,
-      signingIn,
+      authReady: true,
       language,
       theme,
       unreadCount,
@@ -282,17 +270,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setTheme,
       toggleTheme,
       refreshProfile,
+      reloadWorkspaceProfile,
       refreshUnreadCount,
-      loginWithGoogle,
-      logout,
       notify,
       t,
     }),
     [
       user,
       profile,
-      authReady,
-      signingIn,
       language,
       theme,
       unreadCount,
@@ -300,9 +285,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setTheme,
       toggleTheme,
       refreshProfile,
+      reloadWorkspaceProfile,
       refreshUnreadCount,
-      loginWithGoogle,
-      logout,
       notify,
       t,
     ],

@@ -1,13 +1,13 @@
 import React, { useState } from 'react';
-import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
+import { Link, NavLink, useLocation } from 'react-router-dom';
 import {
   BarChart3,
   Bell,
   Calendar,
   Flame,
+  Home,
   LayoutDashboard,
   LayoutGrid,
-  LogOut,
   Menu,
   Palette,
   Settings,
@@ -28,9 +28,8 @@ export function AppShell({
   actions?: React.ReactNode;
   children: React.ReactNode;
 }) {
-  const { user, profile, unreadCount, logout, t } = useApp();
+  const { user, profile, unreadCount, t } = useApp();
   const [mobileOpen, setMobileOpen] = useState(false);
-  const navigate = useNavigate();
   const location = useLocation();
 
   const navItems = [
@@ -44,11 +43,6 @@ export function AppShell({
     { to: '/motivation', label: t('nav.motivation'), icon: Flame },
     { to: '/settings', label: t('nav.settings'), icon: Settings },
   ];
-
-  const handleSignOut = async () => {
-    await logout();
-    navigate('/');
-  };
 
   const sidebarContent = (
     <div className="flex h-full flex-col justify-between bg-[#FAF9F6] dark:bg-[#171412] border-r border-stone-200/80 dark:border-stone-800/90 px-4 py-5">
@@ -109,35 +103,25 @@ export function AppShell({
         </div>
 
         <div className="flex items-center gap-3 px-2 pt-1">
-          {profile?.avatarUrl || user?.photoURL ? (
-            <img
-              src={profile?.avatarUrl || user?.photoURL || ''}
-              alt={profile?.fullName || 'User'}
-              referrerPolicy="no-referrer"
-              className="w-8 h-8 rounded-full object-cover border border-stone-200 dark:border-stone-700 shrink-0"
-            />
-          ) : (
-            <div className="w-8 h-8 rounded-full bg-[#EDE9FE] dark:bg-[#2B2242] text-[#6D28D9] dark:text-[#DDD6FE] flex items-center justify-center text-xs font-semibold shrink-0">
-              {(profile?.fullName || user?.displayName || 'D').slice(0, 1).toUpperCase()}
-            </div>
-          )}
+          <div className="w-8 h-8 rounded-full bg-[#EDE9FE] dark:bg-[#2B2242] text-[#6D28D9] dark:text-[#DDD6FE] flex items-center justify-center text-xs font-semibold shrink-0">
+            {(profile?.fullName || user.displayName || 'D').slice(0, 1).toUpperCase()}
+          </div>
           <div className="min-w-0 flex-1">
             <p className="text-sm font-medium text-stone-900 dark:text-stone-100 truncate">
-              {profile?.fullName || user?.displayName || 'Dreamer'}
+              {profile?.fullName || user.displayName || 'Dreamer'}
             </p>
             <p className="text-xs text-stone-500 dark:text-stone-400 truncate">
-              {profile?.email || user?.email}
+              Local workspace
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => void handleSignOut()}
-            title={t('nav.signOut')}
-            aria-label={t('nav.signOut')}
-            className="p-1.5 rounded-md text-stone-500 hover:text-rose-600 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors shrink-0"
+          <Link
+            to="/"
+            title={t('nav.backHome')}
+            aria-label={t('nav.backHome')}
+            className="p-1.5 rounded-md text-stone-500 hover:text-[#6D28D9] hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors shrink-0"
           >
-            <LogOut className="w-4 h-4" />
-          </button>
+            <Home className="w-4 h-4" />
+          </Link>
         </div>
       </div>
     </div>

@@ -18,7 +18,7 @@ export type GoalCategory =
   | 'personal';
 
 export type ReminderFrequency = 'once' | 'daily' | 'weekly' | 'custom';
-export type NotificationChannel = 'in_app' | 'push' | 'email';
+export type NotificationChannel = 'in_app' | 'push';
 export type NotificationType = 'reminder' | 'deadline' | 'milestone' | 'achievement' | 'system';
 
 export type BoardElementType = 'text' | 'quote' | 'image' | 'sticker';

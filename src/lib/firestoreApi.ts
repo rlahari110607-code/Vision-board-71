@@ -1,16 +1,4 @@
 import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  getDocs,
-  limit,
-  orderBy,
-  setDoc,
-  updateDoc,
-} from 'firebase/firestore/lite';
-import { db, handleFirestoreError, OperationType } from './firebase.ts';
-import {
   FIELD_LIMITS,
   type ActivityItem,
   type AppNotification,
@@ -25,6 +13,15 @@ import {
   type UserProfile,
   type VisionBoard,
 } from '../types/models.ts';
+
+const WORKSPACE_ID_KEY = 'dreavique_workspace_id';
+const KEY_PREFIX = 'dreavique_ws_';
+const IDB_NAME = 'dreavique_assets_db';
+const IDB_STORE = 'assets';
+const IDB_VERSION = 1;
+
+const memoryStore = new Map<string, string>();
+const assetMemory = new Map<string, BoardAsset>();
 
 function uid() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -45,12 +42,137 @@ export function clampStr(value: string | undefined | null, max: number): string 
 export function isSafeMediaUrl(url: string): boolean {
   if (!url) return true;
   if (url.startsWith('/src/assets/images/')) return true;
+  if (url.startsWith('data:image/')) return true;
   try {
     const parsed = new URL(url);
     return parsed.protocol === 'https:' || parsed.protocol === 'http:';
   } catch {
     return false;
   }
+}
+
+export function getOrCreateWorkspaceId(): string {
+  try {
+    const existing = window.localStorage.getItem(WORKSPACE_ID_KEY);
+    if (existing && /^[a-zA-Z0-9_-]{8,80}$/.test(existing)) return existing;
+    const created = createId('ws');
+    window.localStorage.setItem(WORKSPACE_ID_KEY, created);
+    return created;
+  } catch {
+    const fallback = memoryStore.get(WORKSPACE_ID_KEY) || createId('ws');
+    memoryStore.set(WORKSPACE_ID_KEY, fallback);
+    return fallback;
+  }
+}
+
+function storageKey(userId: string, collectionName: string): string {
+  return `${KEY_PREFIX}${userId}_${collectionName}`;
+}
+
+function readJson<T>(userId: string, collectionName: string, fallback: T): T {
+  const key = storageKey(userId, collectionName);
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    const mem = memoryStore.get(key);
+    if (!mem) return fallback;
+    try {
+      return JSON.parse(mem) as T;
+    } catch {
+      return fallback;
+    }
+  }
+}
+
+function writeJson<T>(userId: string, collectionName: string, value: T): void {
+  const key = storageKey(userId, collectionName);
+  const serialized = JSON.stringify(value);
+  memoryStore.set(key, serialized);
+  try {
+    window.localStorage.setItem(key, serialized);
+  } catch {
+    throw new Error('Browser storage quota reached. Export a backup and remove unused items.');
+  }
+}
+
+// ---------- IndexedDB helper for uploaded compressed images ----------
+function openAssetsDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE, { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbPutAsset(asset: BoardAsset): Promise<void> {
+  assetMemory.set(asset.id, asset);
+  const db = await openAssetsDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put(asset);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function idbListAssets(userId: string): Promise<BoardAsset[]> {
+  const db = await openAssetsDb();
+  if (!db) {
+    return Array.from(assetMemory.values()).filter((a) => a.userId === userId);
+  }
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).getAll();
+      req.onsuccess = () => {
+        const list = (req.result as BoardAsset[] | undefined) ?? [];
+        const filtered = list.filter((a) => a.userId === userId);
+        for (const a of filtered) assetMemory.set(a.id, a);
+        resolve(filtered);
+      };
+      req.onerror = () => {
+        resolve(Array.from(assetMemory.values()).filter((a) => a.userId === userId));
+      };
+    } catch {
+      resolve(Array.from(assetMemory.values()).filter((a) => a.userId === userId));
+    }
+  });
+}
+
+async function idbClearUserAssets(userId: string): Promise<void> {
+  const current = await idbListAssets(userId);
+  for (const item of current) assetMemory.delete(item.id);
+  const db = await openAssetsDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE);
+      for (const item of current) store.delete(item.id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
 }
 
 export function sanitizeElements(elements: BoardElement[]): BoardElement[] {
@@ -83,32 +205,6 @@ export function sanitizeElements(elements: BoardElement[]): BoardElement[] {
 }
 
 // ---------- Profile ----------
-function isTransientNetworkError(error: unknown): boolean {
-  const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-  return (
-    msg.includes('the client is offline') ||
-    msg.includes('unavailable') ||
-    msg.includes('failed to fetch') ||
-    msg.includes('network')
-  );
-}
-
-async function withTransientRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
-  let attempt = 0;
-  while (true) {
-    try {
-      return await fn();
-    } catch (error) {
-      if (!isTransientNetworkError(error) || attempt >= retries) {
-        throw error;
-      }
-      const delayMs = attempt === 0 ? 600 : 1400;
-      attempt += 1;
-      await new Promise((resolve) => window.setTimeout(resolve, delayMs));
-    }
-  }
-}
-
 export async function fetchOrCreateProfile(params: {
   uid: string;
   email: string;
@@ -117,23 +213,14 @@ export async function fetchOrCreateProfile(params: {
   defaultLang: LanguageCode;
   defaultTheme: ThemeMode;
 }): Promise<UserProfile> {
-  const path = `users/${params.uid}`;
-  const ref = doc(db, 'users', params.uid);
-  let snap;
-  try {
-    snap = await withTransientRetry(() => getDoc(ref));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
-  }
-  if (snap.exists()) {
-    return snap.data() as UserProfile;
-  }
+  const existing = readJson<UserProfile | null>(params.uid, 'profile', null);
+  if (existing) return existing;
   const now = new Date().toISOString();
   const profile: UserProfile = {
     uid: params.uid,
     fullName: clampStr(params.fullName || 'Dreamer', FIELD_LIMITS.fullName),
-    email: clampStr(params.email, FIELD_LIMITS.email),
-    avatarUrl: isSafeMediaUrl(params.avatarUrl) ? clampStr(params.avatarUrl, FIELD_LIMITS.avatarUrl) : '',
+    email: '',
+    avatarUrl: '',
     preferredLanguage: params.defaultLang,
     theme: params.defaultTheme,
     dailyAffirmation: 'I am building a calm, meaningful, and purposeful life step by step.',
@@ -146,84 +233,68 @@ export async function fetchOrCreateProfile(params: {
     createdAt: now,
     updatedAt: now,
   };
-  try {
-    await withTransientRetry(() => setDoc(ref, profile));
-    return profile;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
+  writeJson(params.uid, 'profile', profile);
+  return profile;
 }
 
 export async function updateProfileDoc(userId: string, patch: Partial<UserProfile>): Promise<void> {
-  const path = `users/${userId}`;
-  try {
-    await updateDoc(doc(db, 'users', userId), {
-      ...(patch.fullName !== undefined ? { fullName: clampStr(patch.fullName, FIELD_LIMITS.fullName) } : {}),
-      ...(patch.preferredLanguage !== undefined ? { preferredLanguage: patch.preferredLanguage } : {}),
-      ...(patch.theme !== undefined ? { theme: patch.theme } : {}),
-      ...(patch.dailyAffirmation !== undefined
-        ? { dailyAffirmation: clampStr(patch.dailyAffirmation, FIELD_LIMITS.affirmation) }
-        : {}),
-      ...(patch.notificationPrefs !== undefined ? { notificationPrefs: patch.notificationPrefs } : {}),
-      updatedAt: new Date().toISOString(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  const current =
+    readJson<UserProfile | null>(userId, 'profile', null) ??
+    (await fetchOrCreateProfile({
+      uid: userId,
+      email: '',
+      fullName: 'Dreamer',
+      avatarUrl: '',
+      defaultLang: 'en',
+      defaultTheme: 'light',
+    }));
+  const updated: UserProfile = {
+    ...current,
+    ...(patch.fullName !== undefined ? { fullName: clampStr(patch.fullName, FIELD_LIMITS.fullName) } : {}),
+    ...(patch.preferredLanguage !== undefined ? { preferredLanguage: patch.preferredLanguage } : {}),
+    ...(patch.theme !== undefined ? { theme: patch.theme } : {}),
+    ...(patch.dailyAffirmation !== undefined
+      ? { dailyAffirmation: clampStr(patch.dailyAffirmation, FIELD_LIMITS.affirmation) }
+      : {}),
+    ...(patch.notificationPrefs !== undefined ? { notificationPrefs: patch.notificationPrefs } : {}),
+    updatedAt: new Date().toISOString(),
+  };
+  writeJson(userId, 'profile', updated);
 }
 
 // ---------- Activity Log ----------
 export async function logActivity(userId: string, activityType: string, description: string): Promise<void> {
-  const id = createId('act');
-  const path = `users/${userId}/activities/${id}`;
   try {
+    const items = readJson<ActivityItem[]>(userId, 'activities', []);
     const item: ActivityItem = {
-      id,
+      id: createId('act'),
       userId,
       activityType: clampStr(activityType, 60),
       description: clampStr(description, FIELD_LIMITS.activityDesc),
       createdAt: new Date().toISOString(),
     };
-    await setDoc(doc(db, 'users', userId, 'activities', id), item);
+    writeJson(userId, 'activities', [item, ...items].slice(0, 40));
   } catch {
-    // Non-blocking activity log failure should not break user action
+    // Non-blocking activity log
   }
 }
 
 export async function listActivities(userId: string): Promise<ActivityItem[]> {
-  const path = `users/${userId}/activities`;
-  try {
-    const snap = await withTransientRetry(() =>
-      getDocs(collection(db, 'users', userId, 'activities')),
-    );
-    const items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<ActivityItem, 'id'>) }));
-    return items.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 20);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return readJson<ActivityItem[]>(userId, 'activities', [])
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, 20);
 }
 
 // ---------- Vision Boards ----------
 export async function listBoards(userId: string): Promise<VisionBoard[]> {
-  const path = `users/${userId}/boards`;
-  try {
-    const snap = await withTransientRetry(() => getDocs(collection(db, 'users', userId, 'boards')));
-    const boards = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<VisionBoard, 'id'>) }));
-    return boards.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 50);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return readJson<VisionBoard[]>(userId, 'boards', [])
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .slice(0, 200);
 }
 
 export async function getBoard(userId: string, boardId: string): Promise<VisionBoard | null> {
-  const path = `users/${userId}/boards/${boardId}`;
-  try {
-    const snap = await withTransientRetry(() => getDoc(doc(db, 'users', userId, 'boards', boardId)));
-    if (!snap.exists()) return null;
-    return { id: snap.id, ...(snap.data() as Omit<VisionBoard, 'id'>) };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
-  }
+  const boards = readJson<VisionBoard[]>(userId, 'boards', []);
+  return boards.find((b) => b.id === boardId) ?? null;
 }
 
 export async function createBoard(
@@ -231,9 +302,7 @@ export async function createBoard(
   input: Omit<VisionBoard, 'id' | 'userId' | 'createdAt' | 'updatedAt'>,
 ): Promise<VisionBoard> {
   const id = createId('brd');
-  const path = `users/${userId}/boards/${id}`;
   const now = new Date().toISOString();
-  const cleanElements = sanitizeElements(input.elements);
   const board: VisionBoard = {
     id,
     userId,
@@ -244,115 +313,116 @@ export async function createBoard(
     texture: input.texture ?? 'dots',
     coverImage: isSafeMediaUrl(input.coverImage) ? clampStr(input.coverImage, 500) : '',
     isPublic: false,
-    elements: cleanElements,
+    elements: sanitizeElements(input.elements),
     createdAt: now,
     updatedAt: now,
   };
-  try {
-    await setDoc(doc(db, 'users', userId, 'boards', id), board);
-    await logActivity(userId, 'board_created', `Created vision board "${board.title}"`);
-    return board;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
+  const boards = readJson<VisionBoard[]>(userId, 'boards', []);
+  writeJson(userId, 'boards', [board, ...boards]);
+  await logActivity(userId, 'board_created', `Created vision board "${board.title}"`);
+  return board;
 }
 
 export async function saveBoard(userId: string, boardId: string, patch: Partial<VisionBoard>): Promise<void> {
-  const path = `users/${userId}/boards/${boardId}`;
+  const boards = readJson<VisionBoard[]>(userId, 'boards', []);
   const now = new Date().toISOString();
-  try {
-    const payload: Record<string, unknown> = { updatedAt: now };
-    if (patch.title !== undefined) payload.title = clampStr(patch.title || 'Untitled Board', FIELD_LIMITS.boardTitle);
-    if (patch.description !== undefined) payload.description = clampStr(patch.description, FIELD_LIMITS.boardDescription);
-    if (patch.background !== undefined) payload.background = clampStr(patch.background, 120);
-    if (patch.texture !== undefined) payload.texture = patch.texture;
-    if (patch.coverImage !== undefined) {
-      payload.coverImage = isSafeMediaUrl(patch.coverImage) ? clampStr(patch.coverImage, 500) : '';
-    }
-    if (patch.isPublic !== undefined) payload.isPublic = Boolean(patch.isPublic);
-    if (patch.elements !== undefined) payload.elements = sanitizeElements(patch.elements);
-    await updateDoc(doc(db, 'users', userId, 'boards', boardId), payload);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  const next = boards.map((b) => {
+    if (b.id !== boardId) return b;
+    return {
+      ...b,
+      ...(patch.title !== undefined ? { title: clampStr(patch.title || 'Untitled Board', FIELD_LIMITS.boardTitle) } : {}),
+      ...(patch.description !== undefined ? { description: clampStr(patch.description, FIELD_LIMITS.boardDescription) } : {}),
+      ...(patch.background !== undefined ? { background: clampStr(patch.background, 120) } : {}),
+      ...(patch.texture !== undefined ? { texture: patch.texture } : {}),
+      ...(patch.coverImage !== undefined
+        ? { coverImage: isSafeMediaUrl(patch.coverImage) ? clampStr(patch.coverImage, 500) : '' }
+        : {}),
+      ...(patch.isPublic !== undefined ? { isPublic: Boolean(patch.isPublic) } : {}),
+      ...(patch.elements !== undefined ? { elements: sanitizeElements(patch.elements) } : {}),
+      updatedAt: now,
+    };
+  });
+  writeJson(userId, 'boards', next);
 }
 
 export async function deleteBoardDoc(userId: string, boardId: string): Promise<void> {
-  const path = `users/${userId}/boards/${boardId}`;
-  try {
-    await deleteDoc(doc(db, 'users', userId, 'boards', boardId));
-    // Also remove public snapshot if it existed
-    try {
-      await deleteDoc(doc(db, 'publicBoards', boardId));
-    } catch {
-      // Ignore if not published
-    }
-    await logActivity(userId, 'board_deleted', 'Deleted a vision board');
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+  const boards = readJson<VisionBoard[]>(userId, 'boards', []);
+  writeJson(userId, 'boards', boards.filter((b) => b.id !== boardId));
+  const pubs = readJson<Record<string, PublicBoardSnapshot>>(userId, 'publicBoards', {});
+  if (pubs[boardId]) {
+    delete pubs[boardId];
+    writeJson(userId, 'publicBoards', pubs);
   }
+  await logActivity(userId, 'board_deleted', 'Deleted a vision board');
 }
 
 export async function syncPublicBoard(
   userId: string,
   board: VisionBoard,
   makePublic: boolean,
-  resolvedAssets?: Record<string, string>,
+  _resolvedAssets?: Record<string, string>,
 ): Promise<void> {
-  const pubRef = doc(db, 'publicBoards', board.id);
-  try {
-    if (!makePublic) {
-      await deleteDoc(pubRef);
-      await saveBoard(userId, board.id, { isPublic: false });
-      return;
-    }
-    // Strip private assetIds from public snapshot so non-owners never see missing images
-    const publicElements = sanitizeElements(board.elements).map((el) => {
-      if (el.type === 'image' && el.assetId && resolvedAssets?.[el.assetId]) {
-        const rest = { ...el };
-        delete rest.assetId;
-        rest.content = '';
-        return rest;
-      }
-      return el;
-    });
-    const snapshot: PublicBoardSnapshot = {
-      id: board.id,
-      ownerUid: userId,
-      title: clampStr(board.title, FIELD_LIMITS.boardTitle),
-      description: clampStr(board.description, FIELD_LIMITS.boardDescription),
-      background: clampStr(board.background, 120),
-      texture: board.texture ?? 'dots',
-      elements: publicElements,
-      updatedAt: new Date().toISOString(),
-    };
-    await setDoc(pubRef, snapshot);
-    await saveBoard(userId, board.id, { isPublic: true });
-    await logActivity(userId, 'board_shared', `Published share link for "${board.title}"`);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `publicBoards/${board.id}`);
+  const pubs = readJson<Record<string, PublicBoardSnapshot>>(userId, 'publicBoards', {});
+  if (!makePublic) {
+    delete pubs[board.id];
+    writeJson(userId, 'publicBoards', pubs);
+    await saveBoard(userId, board.id, { isPublic: false });
+    return;
   }
+  const publicElements = sanitizeElements(board.elements).map((el) => {
+    if (el.type === 'image' && el.assetId) {
+      const rest = { ...el };
+      delete rest.assetId;
+      rest.content = '';
+      return rest;
+    }
+    return el;
+  });
+  pubs[board.id] = {
+    id: board.id,
+    ownerUid: userId,
+    title: clampStr(board.title, FIELD_LIMITS.boardTitle),
+    description: clampStr(board.description, FIELD_LIMITS.boardDescription),
+    background: clampStr(board.background, 120),
+    texture: board.texture ?? 'dots',
+    elements: publicElements,
+    updatedAt: new Date().toISOString(),
+  };
+  writeJson(userId, 'publicBoards', pubs);
+  await saveBoard(userId, board.id, { isPublic: true });
+  await logActivity(userId, 'board_shared', `Enabled share preview for "${board.title}"`);
 }
 
 export async function getPublicBoard(boardId: string): Promise<PublicBoardSnapshot | null> {
-  const path = `publicBoards/${boardId}`;
-  try {
-    const snap = await withTransientRetry(() => getDoc(doc(db, 'publicBoards', boardId)));
-    if (!snap.exists()) return null;
-    return { id: snap.id, ...(snap.data() as Omit<PublicBoardSnapshot, 'id'>) };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
+  const wsId = getOrCreateWorkspaceId();
+  const pubs = readJson<Record<string, PublicBoardSnapshot>>(wsId, 'publicBoards', {});
+  if (pubs[boardId]) return pubs[boardId];
+  const board = await getBoard(wsId, boardId);
+  if (board && board.isPublic) {
+    return {
+      id: board.id,
+      ownerUid: board.userId,
+      title: board.title,
+      description: board.description,
+      background: board.background,
+      texture: board.texture,
+      elements: board.elements,
+      updatedAt: board.updatedAt,
+    };
   }
+  return null;
 }
 
-// ---------- Uploaded Compressed Image Assets ----------
-export async function compressImageFile(file: File): Promise<{ mimeType: 'image/jpeg' | 'image/webp'; dataUrl: string; name: string }> {
+// ---------- Uploaded Compressed Image Assets (IndexedDB) ----------
+export async function compressImageFile(
+  file: File,
+): Promise<{ mimeType: 'image/jpeg' | 'image/webp'; dataUrl: string; name: string }> {
   const allowed = ['image/jpeg', 'image/png', 'image/webp'];
   if (!allowed.includes(file.type)) {
     throw new Error('Please upload a JPG, PNG, or WebP image.');
   }
-  if (file.size > 8 * 1024 * 1024) {
-    throw new Error('Image must be smaller than 8 MB.');
+  if (file.size > 10 * 1024 * 1024) {
+    throw new Error('Image must be smaller than 10 MB.');
   }
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -361,7 +431,7 @@ export async function compressImageFile(file: File): Promise<{ mimeType: 'image/
       const img = new Image();
       img.onerror = () => reject(new Error('Invalid image file.'));
       img.onload = () => {
-        const maxDim = 680;
+        const maxDim = 900;
         let { width, height } = img;
         if (width > maxDim || height > maxDim) {
           const ratio = Math.min(maxDim / width, maxDim / height);
@@ -377,16 +447,7 @@ export async function compressImageFile(file: File): Promise<{ mimeType: 'image/
           return;
         }
         ctx.drawImage(img, 0, 0, width, height);
-        let quality = 0.78;
-        let dataUrl = canvas.toDataURL('image/jpeg', quality);
-        while (dataUrl.length > 240000 && quality > 0.35) {
-          quality -= 0.1;
-          dataUrl = canvas.toDataURL('image/jpeg', quality);
-        }
-        if (dataUrl.length > FIELD_LIMITS.assetDataUrl) {
-          reject(new Error('Image is too complex to store compactly. Try a smaller image or an image URL.'));
-          return;
-        }
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
         resolve({
           mimeType: 'image/jpeg',
           dataUrl,
@@ -401,55 +462,36 @@ export async function compressImageFile(file: File): Promise<{ mimeType: 'image/
 
 export async function uploadBoardAsset(userId: string, file: File): Promise<BoardAsset> {
   const compressed = await compressImageFile(file);
-  const id = createId('img');
-  const path = `users/${userId}/assets/${id}`;
   const asset: BoardAsset = {
-    id,
+    id: createId('img'),
     userId,
     name: compressed.name,
     mimeType: compressed.mimeType,
     dataUrl: compressed.dataUrl,
     createdAt: new Date().toISOString(),
   };
-  try {
-    await setDoc(doc(db, 'users', userId, 'assets', id), asset);
-    return asset;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
+  await idbPutAsset(asset);
+  return asset;
 }
 
 export async function listBoardAssets(userId: string): Promise<BoardAsset[]> {
-  const path = `users/${userId}/assets`;
-  try {
-    const snap = await withTransientRetry(() => getDocs(collection(db, 'users', userId, 'assets')));
-    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<BoardAsset, 'id'>) }));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return idbListAssets(userId);
 }
 
 // ---------- Goals ----------
 export async function listGoals(userId: string): Promise<Goal[]> {
-  const path = `users/${userId}/goals`;
-  try {
-    const snap = await withTransientRetry(() => getDocs(collection(db, 'users', userId, 'goals')));
-    const goals = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Goal, 'id'>) }));
-    return goals.sort((a, b) => a.deadline.localeCompare(b.deadline)).slice(0, 150);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return readJson<Goal[]>(userId, 'goals', [])
+    .sort((a, b) => a.deadline.localeCompare(b.deadline))
+    .slice(0, 300);
 }
 
 export async function createGoal(
   userId: string,
   input: Omit<Goal, 'id' | 'userId' | 'createdAt' | 'updatedAt'>,
 ): Promise<Goal> {
-  const id = createId('goal');
-  const path = `users/${userId}/goals/${id}`;
   const now = new Date().toISOString();
   const goal: Goal = {
-    id,
+    id: createId('goal'),
     userId,
     boardId: clampStr(input.boardId, 128),
     title: clampStr(input.title, FIELD_LIMITS.goalTitle),
@@ -471,80 +513,76 @@ export async function createGoal(
     createdAt: now,
     updatedAt: now,
   };
-  try {
-    await setDoc(doc(db, 'users', userId, 'goals', id), goal);
-    await logActivity(userId, 'goal_created', `Added goal "${goal.title}"`);
-    return goal;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
+  const goals = readJson<Goal[]>(userId, 'goals', []);
+  writeJson(userId, 'goals', [goal, ...goals]);
+  await logActivity(userId, 'goal_created', `Added goal "${goal.title}"`);
+  return goal;
 }
 
 export async function updateGoalDoc(userId: string, goalId: string, patch: Partial<Goal>): Promise<void> {
-  const path = `users/${userId}/goals/${goalId}`;
-  try {
-    const payload: Record<string, unknown> = { updatedAt: new Date().toISOString() };
-    if (patch.boardId !== undefined) payload.boardId = clampStr(patch.boardId, 128);
-    if (patch.title !== undefined) payload.title = clampStr(patch.title, FIELD_LIMITS.goalTitle);
-    if (patch.description !== undefined) payload.description = clampStr(patch.description, FIELD_LIMITS.goalDescription);
-    if (patch.category !== undefined) payload.category = patch.category;
-    if (patch.imageUrl !== undefined) {
-      payload.imageUrl = isSafeMediaUrl(patch.imageUrl) ? clampStr(patch.imageUrl, 600) : '';
-    }
-    if (patch.priority !== undefined) payload.priority = patch.priority;
-    if (patch.status !== undefined) payload.status = patch.status;
-    if (patch.progress !== undefined) payload.progress = Math.max(0, Math.min(100, Math.round(patch.progress)));
-    if (patch.startDate !== undefined) payload.startDate = patch.startDate;
-    if (patch.deadline !== undefined) payload.deadline = patch.deadline;
-    if (patch.notes !== undefined) payload.notes = clampStr(patch.notes, FIELD_LIMITS.goalNotes);
-    if (patch.milestones !== undefined) {
-      payload.milestones = patch.milestones.slice(0, FIELD_LIMITS.maxMilestones).map((m) => ({
-        id: m.id || createId('ms'),
-        title: clampStr(m.title, 120),
-        deadline: m.deadline,
-        isCompleted: Boolean(m.isCompleted),
-      }));
-    }
-    await updateDoc(doc(db, 'users', userId, 'goals', goalId), payload);
-    if (patch.status === 'completed') {
-      await logActivity(userId, 'goal_completed', `Completed goal "${patch.title ?? ''}"`);
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+  const goals = readJson<Goal[]>(userId, 'goals', []);
+  const now = new Date().toISOString();
+  const next = goals.map((g) => {
+    if (g.id !== goalId) return g;
+    return {
+      ...g,
+      ...(patch.boardId !== undefined ? { boardId: clampStr(patch.boardId, 128) } : {}),
+      ...(patch.title !== undefined ? { title: clampStr(patch.title, FIELD_LIMITS.goalTitle) } : {}),
+      ...(patch.description !== undefined ? { description: clampStr(patch.description, FIELD_LIMITS.goalDescription) } : {}),
+      ...(patch.category !== undefined ? { category: patch.category } : {}),
+      ...(patch.imageUrl !== undefined
+        ? { imageUrl: isSafeMediaUrl(patch.imageUrl) ? clampStr(patch.imageUrl, 600) : '' }
+        : {}),
+      ...(patch.priority !== undefined ? { priority: patch.priority } : {}),
+      ...(patch.status !== undefined ? { status: patch.status } : {}),
+      ...(patch.progress !== undefined ? { progress: Math.max(0, Math.min(100, Math.round(patch.progress))) } : {}),
+      ...(patch.startDate !== undefined ? { startDate: patch.startDate } : {}),
+      ...(patch.deadline !== undefined ? { deadline: patch.deadline } : {}),
+      ...(patch.notes !== undefined ? { notes: clampStr(patch.notes, FIELD_LIMITS.goalNotes) } : {}),
+      ...(patch.milestones !== undefined
+        ? {
+            milestones: patch.milestones.slice(0, FIELD_LIMITS.maxMilestones).map((m) => ({
+              id: m.id || createId('ms'),
+              title: clampStr(m.title, 120),
+              deadline: m.deadline,
+              isCompleted: Boolean(m.isCompleted),
+            })),
+          }
+        : {}),
+      updatedAt: now,
+    };
+  });
+  writeJson(userId, 'goals', next);
+  if (patch.status === 'completed') {
+    await logActivity(userId, 'goal_completed', `Completed goal "${patch.title ?? ''}"`);
   }
 }
 
 export async function deleteGoalDoc(userId: string, goalId: string): Promise<void> {
-  const path = `users/${userId}/goals/${goalId}`;
-  try {
-    await deleteDoc(doc(db, 'users', userId, 'goals', goalId));
-    await logActivity(userId, 'goal_deleted', 'Removed a goal');
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
+  const goals = readJson<Goal[]>(userId, 'goals', []);
+  writeJson(userId, 'goals', goals.filter((g) => g.id !== goalId));
+  await logActivity(userId, 'goal_deleted', 'Removed a goal');
 }
 
 // ---------- Reminders ----------
 export async function listReminders(userId: string): Promise<Reminder[]> {
-  const path = `users/${userId}/reminders`;
-  try {
-    const snap = await withTransientRetry(() => getDocs(collection(db, 'users', userId, 'reminders')));
-    const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Reminder, 'id'>) }));
-    return list.sort((a, b) => `${a.reminderDate} ${a.reminderTime}`.localeCompare(`${b.reminderDate} ${b.reminderTime}`));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return readJson<Reminder[]>(userId, 'reminders', [])
+    .map((r) => ({
+      ...r,
+      notificationType: (r.notificationType === 'push' ? 'push' : 'in_app') as Reminder['notificationType'],
+    }))
+    .sort((a, b) =>
+      `${a.reminderDate} ${a.reminderTime}`.localeCompare(`${b.reminderDate} ${b.reminderTime}`),
+    );
 }
 
 export async function createReminder(
   userId: string,
   input: Omit<Reminder, 'id' | 'userId' | 'lastTriggeredKey' | 'createdAt' | 'updatedAt'>,
 ): Promise<Reminder> {
-  const id = createId('rem');
-  const path = `users/${userId}/reminders/${id}`;
   const now = new Date().toISOString();
   const rem: Reminder = {
-    id,
+    id: createId('rem'),
     userId,
     goalId: clampStr(input.goalId, 128),
     title: clampStr(input.title, FIELD_LIMITS.reminderTitle),
@@ -558,56 +596,40 @@ export async function createReminder(
     createdAt: now,
     updatedAt: now,
   };
-  try {
-    await setDoc(doc(db, 'users', userId, 'reminders', id), rem);
-    await logActivity(userId, 'reminder_created', `Scheduled reminder "${rem.title}"`);
-    return rem;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
+  const list = readJson<Reminder[]>(userId, 'reminders', []);
+  writeJson(userId, 'reminders', [rem, ...list]);
+  await logActivity(userId, 'reminder_created', `Scheduled reminder "${rem.title}"`);
+  return rem;
 }
 
 export async function updateReminderDoc(userId: string, remId: string, patch: Partial<Reminder>): Promise<void> {
-  const path = `users/${userId}/reminders/${remId}`;
-  try {
-    await updateDoc(doc(db, 'users', userId, 'reminders', remId), {
-      ...patch,
-      updatedAt: new Date().toISOString(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  const list = readJson<Reminder[]>(userId, 'reminders', []);
+  const now = new Date().toISOString();
+  writeJson(
+    userId,
+    'reminders',
+    list.map((r) => (r.id === remId ? { ...r, ...patch, updatedAt: now } : r)),
+  );
 }
 
 export async function deleteReminderDoc(userId: string, remId: string): Promise<void> {
-  const path = `users/${userId}/reminders/${remId}`;
-  try {
-    await deleteDoc(doc(db, 'users', userId, 'reminders', remId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
+  const list = readJson<Reminder[]>(userId, 'reminders', []);
+  writeJson(userId, 'reminders', list.filter((r) => r.id !== remId));
 }
 
 // ---------- Notifications ----------
 export async function listNotifications(userId: string): Promise<AppNotification[]> {
-  const path = `users/${userId}/notifications`;
-  try {
-    const snap = await withTransientRetry(() => getDocs(collection(db, 'users', userId, 'notifications')));
-    const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AppNotification, 'id'>) }));
-    return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 60);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return readJson<AppNotification[]>(userId, 'notifications', [])
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, 60);
 }
 
 export async function createNotification(
   userId: string,
   input: Omit<AppNotification, 'id' | 'userId' | 'createdAt'>,
 ): Promise<AppNotification> {
-  const id = createId('ntf');
-  const path = `users/${userId}/notifications/${id}`;
   const item: AppNotification = {
-    id,
+    id: createId('ntf'),
     userId,
     title: clampStr(input.title, 140),
     message: clampStr(input.message, 500),
@@ -616,52 +638,38 @@ export async function createNotification(
     relatedId: clampStr(input.relatedId, 128),
     createdAt: new Date().toISOString(),
   };
-  try {
-    await setDoc(doc(db, 'users', userId, 'notifications', id), item);
-    return item;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
+  const list = readJson<AppNotification[]>(userId, 'notifications', []);
+  writeJson(userId, 'notifications', [item, ...list].slice(0, 100));
+  return item;
 }
 
 export async function markNotificationRead(userId: string, notifId: string): Promise<void> {
-  const path = `users/${userId}/notifications/${notifId}`;
-  try {
-    await updateDoc(doc(db, 'users', userId, 'notifications', notifId), { isRead: true });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  const list = readJson<AppNotification[]>(userId, 'notifications', []);
+  writeJson(
+    userId,
+    'notifications',
+    list.map((n) => (n.id === notifId ? { ...n, isRead: true } : n)),
+  );
 }
 
 export async function deleteNotificationDoc(userId: string, notifId: string): Promise<void> {
-  const path = `users/${userId}/notifications/${notifId}`;
-  try {
-    await deleteDoc(doc(db, 'users', userId, 'notifications', notifId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
+  const list = readJson<AppNotification[]>(userId, 'notifications', []);
+  writeJson(userId, 'notifications', list.filter((n) => n.id !== notifId));
 }
 
 // ---------- Quotes & Check-ins ----------
 export async function listQuotes(userId: string): Promise<QuoteItem[]> {
-  const path = `users/${userId}/quotes`;
-  try {
-    const snap = await withTransientRetry(() => getDocs(collection(db, 'users', userId, 'quotes')));
-    const items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<QuoteItem, 'id'>) }));
-    return items.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 100);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return readJson<QuoteItem[]>(userId, 'quotes', [])
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, 150);
 }
 
 export async function createQuote(
   userId: string,
   input: Omit<QuoteItem, 'id' | 'userId' | 'createdAt'>,
 ): Promise<QuoteItem> {
-  const id = createId('qt');
-  const path = `users/${userId}/quotes/${id}`;
   const item: QuoteItem = {
-    id,
+    id: createId('qt'),
     userId,
     text: clampStr(input.text, FIELD_LIMITS.quoteText),
     author: clampStr(input.author, FIELD_LIMITS.quoteAuthor),
@@ -669,31 +677,113 @@ export async function createQuote(
     isFavorite: Boolean(input.isFavorite),
     createdAt: new Date().toISOString(),
   };
-  try {
-    await setDoc(doc(db, 'users', userId, 'quotes', id), item);
-    return item;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
+  const list = readJson<QuoteItem[]>(userId, 'quotes', []);
+  writeJson(userId, 'quotes', [item, ...list]);
+  return item;
 }
 
 export async function toggleQuoteFavorite(userId: string, quoteId: string, isFavorite: boolean): Promise<void> {
-  const path = `users/${userId}/quotes/${quoteId}`;
-  try {
-    await updateDoc(doc(db, 'users', userId, 'quotes', quoteId), { isFavorite });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  const list = readJson<QuoteItem[]>(userId, 'quotes', []);
+  writeJson(
+    userId,
+    'quotes',
+    list.map((q) => (q.id === quoteId ? { ...q, isFavorite } : q)),
+  );
 }
 
 export async function deleteQuoteDoc(userId: string, quoteId: string): Promise<void> {
-  const path = `users/${userId}/quotes/${quoteId}`;
-  try {
-    await deleteDoc(doc(db, 'users', userId, 'quotes', quoteId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
+  const list = readJson<QuoteItem[]>(userId, 'quotes', []);
+  writeJson(userId, 'quotes', list.filter((q) => q.id !== quoteId));
 }
 
-// Keep unused imports clean for tree shaking
-export { limit, orderBy };
+// ---------- Workspace Backup Export / Import / Reset ----------
+export interface WorkspaceBackup {
+  app: 'DREAVIQUE';
+  version: 1;
+  exportedAt: string;
+  profile: UserProfile | null;
+  boards: VisionBoard[];
+  assets: BoardAsset[];
+  goals: Goal[];
+  reminders: Reminder[];
+  notifications: AppNotification[];
+  quotes: QuoteItem[];
+  activities: ActivityItem[];
+}
+
+export async function exportWorkspaceBackup(userId: string): Promise<WorkspaceBackup> {
+  const [profile, boards, assets, goals, reminders, notifications, quotes, activities] =
+    await Promise.all([
+      Promise.resolve(readJson<UserProfile | null>(userId, 'profile', null)),
+      listBoards(userId),
+      idbListAssets(userId),
+      listGoals(userId),
+      listReminders(userId),
+      listNotifications(userId),
+      listQuotes(userId),
+      listActivities(userId),
+    ]);
+  return {
+    app: 'DREAVIQUE',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    profile,
+    boards,
+    assets,
+    goals,
+    reminders,
+    notifications,
+    quotes,
+    activities,
+  };
+}
+
+export async function importWorkspaceBackup(userId: string, rawJson: string): Promise<{ boards: number; goals: number }> {
+  const parsed = JSON.parse(rawJson) as Partial<WorkspaceBackup>;
+  if (parsed.app !== 'DREAVIQUE' || !Array.isArray(parsed.boards) || !Array.isArray(parsed.goals)) {
+    throw new Error('Invalid DREAVIQUE backup file.');
+  }
+  if (parsed.profile) {
+    writeJson(userId, 'profile', { ...parsed.profile, uid: userId, updatedAt: new Date().toISOString() });
+  }
+  writeJson(
+    userId,
+    'boards',
+    parsed.boards.map((b) => ({ ...b, userId, elements: sanitizeElements(b.elements ?? []) })),
+  );
+  writeJson(userId, 'goals', parsed.goals.map((g) => ({ ...g, userId })));
+  if (Array.isArray(parsed.reminders)) {
+    writeJson(userId, 'reminders', parsed.reminders.map((r) => ({ ...r, userId })));
+  }
+  if (Array.isArray(parsed.notifications)) {
+    writeJson(userId, 'notifications', parsed.notifications.map((n) => ({ ...n, userId })));
+  }
+  if (Array.isArray(parsed.quotes)) {
+    writeJson(userId, 'quotes', parsed.quotes.map((q) => ({ ...q, userId })));
+  }
+  if (Array.isArray(parsed.activities)) {
+    writeJson(userId, 'activities', parsed.activities.map((a) => ({ ...a, userId })));
+  }
+  if (Array.isArray(parsed.assets)) {
+    for (const asset of parsed.assets) {
+      if (asset && asset.id && typeof asset.dataUrl === 'string' && asset.dataUrl.startsWith('data:image/')) {
+        await idbPutAsset({ ...asset, userId });
+      }
+    }
+  }
+  return { boards: parsed.boards.length, goals: parsed.goals.length };
+}
+
+export async function resetWorkspaceData(userId: string): Promise<void> {
+  const collections = ['boards', 'goals', 'reminders', 'notifications', 'quotes', 'activities', 'publicBoards'];
+  for (const name of collections) {
+    const key = storageKey(userId, name);
+    memoryStore.delete(key);
+    try {
+      window.localStorage.removeItem(key);
+    } catch {
+      // ignore
+    }
+  }
+  await idbClearUserAssets(userId);
+}

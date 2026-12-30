@@ -1,11 +1,9 @@
-import React from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MotionConfig } from 'framer-motion';
-import { AppProvider, useApp } from './contexts/AppContext.tsx';
+import { AppProvider } from './contexts/AppContext.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { LandingPage } from './pages/LandingPage.tsx';
-import { AuthPage } from './pages/AuthPage.tsx';
 import { DashboardPage } from './pages/DashboardPage.tsx';
 import { BoardsPage } from './pages/BoardsPage.tsx';
 import { TemplatesPage } from './pages/TemplatesPage.tsx';
@@ -24,19 +22,6 @@ const queryClient = new QueryClient({
   },
 });
 
-function ProtectedRoute({ children }: { children: React.ReactNode }) {
-  const { user, authReady, t } = useApp();
-  if (!authReady) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-[#FAF9F6] dark:bg-[#141210] text-sm text-stone-500">
-        {t('common.loading')}
-      </div>
-    );
-  }
-  if (!user) return <Navigate to="/auth" replace />;
-  return <>{children}</>;
-}
-
 export default function App() {
   return (
     <ErrorBoundary>
@@ -46,90 +31,18 @@ export default function App() {
             <BrowserRouter>
               <Routes>
                 <Route path="/" element={<LandingPage />} />
-                <Route path="/auth" element={<AuthPage />} />
+                <Route path="/auth" element={<Navigate to="/dashboard" replace />} />
                 <Route path="/shared/:boardId" element={<SharedBoardPage />} />
-
-                <Route
-                  path="/dashboard"
-                  element={
-                    <ProtectedRoute>
-                      <DashboardPage />
-                    </ProtectedRoute>
-                  }
-                />
-                <Route
-                  path="/boards"
-                  element={
-                    <ProtectedRoute>
-                      <BoardsPage />
-                    </ProtectedRoute>
-                  }
-                />
-                <Route
-                  path="/templates"
-                  element={
-                    <ProtectedRoute>
-                      <TemplatesPage />
-                    </ProtectedRoute>
-                  }
-                />
-                <Route
-                  path="/studio/:boardId"
-                  element={
-                    <ProtectedRoute>
-                      <StudioPage />
-                    </ProtectedRoute>
-                  }
-                />
-                <Route
-                  path="/goals"
-                  element={
-                    <ProtectedRoute>
-                      <GoalsPage />
-                    </ProtectedRoute>
-                  }
-                />
-                <Route
-                  path="/calendar"
-                  element={
-                    <ProtectedRoute>
-                      <CalendarPage />
-                    </ProtectedRoute>
-                  }
-                />
-                <Route
-                  path="/reminders"
-                  element={
-                    <ProtectedRoute>
-                      <RemindersPage />
-                    </ProtectedRoute>
-                  }
-                />
-                <Route
-                  path="/analytics"
-                  element={
-                    <ProtectedRoute>
-                      <AnalyticsPage />
-                    </ProtectedRoute>
-                  }
-                />
-                <Route
-                  path="/motivation"
-                  element={
-                    <ProtectedRoute>
-                      <MotivationPage />
-                    </ProtectedRoute>
-                  }
-                />
-                <Route
-                  path="/settings"
-                  element={
-                    <ProtectedRoute>
-                      <SettingsPage />
-                    </ProtectedRoute>
-                  }
-                />
-
+                <Route path="/dashboard" element={<DashboardPage />} />
+                <Route path="/boards" element={<BoardsPage />} />
+                <Route path="/templates" element={<TemplatesPage />} />
+                <Route path="/studio/:boardId" element={<StudioPage />} />
+                <Route path="/goals" element={<GoalsPage />} />
+                <Route path="/calendar" element={<CalendarPage />} />
+                <Route path="/reminders" element={<RemindersPage />} />
+                <Route path="/analytics" element={<AnalyticsPage />} />
+                <Route path="/motivation" element={<MotivationPage />} />
+                <Route path="/settings" element={<SettingsPage />} />
                 <Route path="*" element={<Navigate to="/" replace />} />
               </Routes>
             </BrowserRouter>
